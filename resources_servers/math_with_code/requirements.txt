@@ -2,3 +2,9 @@
 numpy
 scipy
 pandas
+sympy
+matplotlib
+# antlr4_9_3 extra pins antlr4-python3-runtime==4.9.3 to stay compatible with
+# hydra/omegaconf (require antlr 4.9.*); the antlr4_13_2 extra breaks them.
+math-verify[antlr4_9_3]
+antlr4-python3-runtime==4.9.3

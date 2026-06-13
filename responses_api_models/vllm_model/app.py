@@ -131,6 +131,65 @@ class VLLMModel(SimpleResponsesAPIModel):
 
         self._converter = self.get_converter()
 
+    @staticmethod
+    def _append_jsonl(path: Optional[str], row: Dict[str, Any]) -> None:
+        if not path:
+            return
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        payload = (json.dumps(row, ensure_ascii=False, default=str) + "\n").encode("utf-8")
+        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644)
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+
+    def _raw_trace_base(self, request: Request, body_dict: Dict[str, Any], request_id: str) -> Dict[str, Any]:
+        messages = body_dict.get("messages") or []
+        return {
+            "request_id": request_id,
+            "created_at": time(),
+            "session_id": request.session.get(SESSION_ID_KEY),
+            "server_name": self.config.name,
+            "model": body_dict.get("model", self.config.model),
+            "base_urls": list(self.config.base_url),
+            "num_messages": len(messages),
+        }
+
+    def _append_raw_turn(
+        self,
+        trace_base: Dict[str, Any],
+        api: str,
+        raw_input: Dict[str, Any],
+        raw_response: Optional[Dict[str, Any]] = None,
+        error: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        row = trace_base | {
+            "api": api,
+            "created_at": time(),
+            "input_messages": deepcopy(raw_input.get("messages")),
+            "raw_input": deepcopy(raw_input),
+        }
+        if raw_response is not None:
+            row["raw_response"] = deepcopy(raw_response)
+            if api == "chat_completions":
+                choice = (raw_response.get("choices") or [{}])[0]
+                assistant_message = choice.get("message") or {}
+                row |= {
+                    "finish_reason": choice.get("finish_reason"),
+                    "assistant_message": deepcopy(assistant_message),
+                    "assistant_content": assistant_message.get("content"),
+                    "assistant_reasoning_content": assistant_message.get("reasoning_content")
+                    or assistant_message.get("reasoning"),
+                    "assistant_tool_calls": deepcopy(assistant_message.get("tool_calls")),
+                }
+            elif api == "responses":
+                row["response_output"] = deepcopy(raw_response.get("output"))
+        if error is not None:
+            row["error"] = error
+        self._append_jsonl(os.environ.get("NEMO_GYM_RAW_SERVER_TURNS_JSONL"), row)
+
     async def responses(
         self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming = Body()
     ) -> NeMoGymResponse:
@@ -218,7 +277,39 @@ class VLLMModel(SimpleResponsesAPIModel):
             body_dict = self.config.extra_body | body_dict
 
         client = self._resolve_client(request)
-        response_dict = await client.create_response(**body_dict)
+        request_id = uuid4().hex
+        trace_base = self._raw_trace_base(request, body_dict, request_id)
+        self._append_jsonl(
+            os.environ.get("NEMO_GYM_RAW_SERVER_REQUESTS_JSONL"),
+            trace_base | {"api": "responses", "raw_input": deepcopy(body_dict)},
+        )
+        try:
+            response_dict = await client.create_response(**body_dict)
+        except Exception as e:
+            self._append_jsonl(
+                os.environ.get("NEMO_GYM_RAW_SERVER_RESPONSES_JSONL"),
+                trace_base
+                | {
+                    "api": "responses",
+                    "created_at": time(),
+                    "error": {
+                        "type": type(e).__name__,
+                        "message": str(e),
+                    },
+                },
+            )
+            self._append_raw_turn(
+                trace_base,
+                "responses",
+                body_dict,
+                error={"type": type(e).__name__, "message": str(e)},
+            )
+            raise
+        self._append_jsonl(
+            os.environ.get("NEMO_GYM_RAW_SERVER_RESPONSES_JSONL"),
+            trace_base | {"api": "responses", "created_at": time(), "raw_response": deepcopy(response_dict)},
+        )
+        self._append_raw_turn(trace_base, "responses", body_dict, response_dict)
 
         return NeMoGymResponse.model_validate(response_dict)
 
@@ -452,9 +543,38 @@ class VLLMModel(SimpleResponsesAPIModel):
                 res.choices[0].finish_reason = "content_filter"
                 return res
 
+        request_id = uuid4().hex
+        trace_base = self._raw_trace_base(request, body_dict, request_id)
+        self._append_jsonl(
+            os.environ.get("NEMO_GYM_RAW_SERVER_REQUESTS_JSONL"),
+            trace_base | {"api": "chat_completions", "raw_input": deepcopy(body_dict)},
+        )
+
         try:
             chat_completion_dict = await client.create_chat_completion(**body_dict)
         except ClientResponseError as e:
+            result_content_str = e.response_content.decode()
+            self._append_jsonl(
+                os.environ.get("NEMO_GYM_RAW_SERVER_RESPONSES_JSONL"),
+                trace_base
+                | {
+                    "api": "chat_completions",
+                    "created_at": time(),
+                    "error": {
+                        "type": type(e).__name__,
+                        "status": e.status,
+                        "message": e.message,
+                        "response_content": result_content_str,
+                    },
+                },
+            )
+            error = {
+                "type": type(e).__name__,
+                "status": e.status,
+                "message": e.message,
+                "response_content": result_content_str,
+            }
+            self._append_raw_turn(trace_base, "chat_completions", body_dict, error=error)
             """
             Example messages for out of context length:
 
@@ -466,8 +586,6 @@ class VLLMModel(SimpleResponsesAPIModel):
             3. https://github.com/vllm-project/vllm/blob/685c99ee77b4818dcdd15b30fe0e0eff0d5d22ec/vllm/entrypoints/openai/serving_engine.py#L948
             4. https://github.com/vllm-project/vllm/blob/685c99ee77b4818dcdd15b30fe0e0eff0d5d22ec/vllm/sampling_params.py#L463
             """
-            result_content_str = e.response_content.decode()
-
             is_out_of_context_length = e.status == 400 and (
                 "context length" in result_content_str or "max_tokens" in result_content_str
             )
@@ -477,6 +595,33 @@ class VLLMModel(SimpleResponsesAPIModel):
                 return res
             else:
                 raise e
+        except Exception as e:
+            self._append_jsonl(
+                os.environ.get("NEMO_GYM_RAW_SERVER_RESPONSES_JSONL"),
+                trace_base
+                | {
+                    "api": "chat_completions",
+                    "created_at": time(),
+                    "error": {
+                        "type": type(e).__name__,
+                        "message": str(e),
+                    },
+                },
+            )
+            self._append_raw_turn(
+                trace_base,
+                "chat_completions",
+                body_dict,
+                error={"type": type(e).__name__, "message": str(e)},
+            )
+            raise
+
+        self._append_jsonl(
+            os.environ.get("NEMO_GYM_RAW_SERVER_RESPONSES_JSONL"),
+            trace_base
+            | {"api": "chat_completions", "created_at": time(), "raw_response": deepcopy(chat_completion_dict)},
+        )
+        self._append_raw_turn(trace_base, "chat_completions", body_dict, chat_completion_dict)
 
         choice_dict = chat_completion_dict["choices"][0]
         if self.config.uses_reasoning_parser:

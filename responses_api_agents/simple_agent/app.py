@@ -13,7 +13,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import os
+import time
 from typing import List
+
+
+def _rollout_deadline() -> float | None:
+    """Optional per-rollout wall-clock budget via NEMO_GYM_ROLLOUT_TIMEOUT_S.
+
+    Returns an absolute monotonic deadline, or None if unset/invalid. Used to bound
+    pathological multi-turn rollouts (e.g. a reasoning model that never converges and
+    burns its full per-turn budget every turn). Default off = no behavior change.
+    """
+    raw = os.environ.get("NEMO_GYM_ROLLOUT_TIMEOUT_S", "").strip()
+    if not raw:
+        return None
+    try:
+        secs = float(raw)
+    except ValueError:
+        return None
+    return time.monotonic() + secs if secs > 0 else None
 
 from fastapi import Request, Response
 from pydantic import ConfigDict, ValidationError
@@ -76,12 +95,19 @@ class SimpleAgent(SimpleResponsesAPIAgent):
 
         new_outputs = []
         usage = None
+        turn_output_tokens: List[int] = []  # output tokens generated per model turn (eval bookkeeping)
         step = 0
+        deadline = _rollout_deadline()  # optional per-rollout wall-clock budget
         model_server_cookies = None  # update the cookies on every model response
         resources_server_cookies = request.cookies  # update the cookies on every resources server response
 
         while True:
             step += 1
+            # Stop a runaway rollout that has exceeded its wall-clock budget. We break
+            # before the next model call so the partial trajectory is still verified
+            # (typically reward 0, which a non-converging runaway would earn anyway).
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             new_body = body.model_copy(update={"input": body.input + new_outputs})
 
             model_response = await self.server_client.post(
@@ -103,6 +129,10 @@ class SimpleAgent(SimpleResponsesAPIAgent):
 
             output = model_response.output
             new_outputs.extend(output)
+
+            # Record this turn's output tokens before the usage folding below mutates
+            # the first turn's `model_response.usage` to None.
+            turn_output_tokens.append(int(model_response.usage.output_tokens) if model_response.usage else 0)
 
             if not usage:
                 usage = model_response.usage
@@ -171,6 +201,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
 
         model_response.output = new_outputs
         model_response.usage = usage
+        model_response.ng_turn_output_tokens = turn_output_tokens
         return model_response
 
     async def run(self, request: Request, body: SimpleAgentRunRequest) -> SimpleAgentVerifyResponse:

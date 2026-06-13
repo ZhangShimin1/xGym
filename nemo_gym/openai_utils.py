@@ -300,6 +300,11 @@ class NeMoGymResponseUsage(ResponseUsage):
 class NeMoGymResponse(Response):
     output: List[NeMoGymResponseOutputItem]
     usage: Optional[NeMoGymResponseUsage] = None
+    # Eval bookkeeping: output tokens generated per model turn across a multi-turn
+    # agent loop (the loop otherwise only keeps the summed usage). Lets regular-mode
+    # eval report tokens-per-turn without saving full responses. Default None =
+    # no effect on training / other consumers.
+    ng_turn_output_tokens: Optional[List[int]] = None
 
 
 ########################################

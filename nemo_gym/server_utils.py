@@ -15,6 +15,7 @@
 import asyncio
 import atexit
 import json
+import os
 import resource
 import sys
 import time
@@ -100,6 +101,26 @@ def get_global_aiohttp_client(
     return set_global_aiohttp_client(cfg)
 
 
+def _global_aiohttp_timeout() -> ClientTimeout:
+    """Per-request timeout for the global aiohttp client.
+
+    Default: no timeout (preserves prior behavior). Set ``NEMO_GYM_HTTP_TIMEOUT_S``
+    to a positive number of seconds to bound each request so a silently-dropped
+    connection (e.g. an unstable router pod that vanishes without closing the
+    socket) errors out and is retried by ServerClient, instead of hanging forever
+    and wedging all rollout-collection concurrency slots.
+    """
+    raw = os.environ.get("NEMO_GYM_HTTP_TIMEOUT_S", "").strip()
+    if raw:
+        try:
+            secs = float(raw)
+            if secs > 0:
+                return ClientTimeout(total=secs)
+        except ValueError:
+            pass
+    return ClientTimeout()
+
+
 def set_global_aiohttp_client(cfg: GlobalAIOHTTPAsyncClientConfig) -> ClientSession:  # pragma: no cover
     assert not is_global_aiohttp_client_setup(), (
         "There is already a global aiohttp client setup. Please refactor your code or call `global_aiohttp_client_exit` if you want to explicitly re-make the client!"
@@ -111,7 +132,7 @@ def set_global_aiohttp_client(cfg: GlobalAIOHTTPAsyncClientConfig) -> ClientSess
             limit=cfg.global_aiohttp_connector_limit // num_workers,
             limit_per_host=cfg.global_aiohttp_connector_limit_per_host // num_workers,
         ),
-        timeout=ClientTimeout(),
+        timeout=_global_aiohttp_timeout(),
         cookie_jar=DummyCookieJar(),
     )
 

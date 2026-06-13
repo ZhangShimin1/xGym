@@ -13,17 +13,44 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import builtins
+import cmath
+import collections
+import decimal
+import fractions
+import functools
+import itertools
 import io
 import json
+import math
 import multiprocessing
+import random
+import re
 import signal
+import statistics
+import sys
 import time
 from contextlib import redirect_stderr, redirect_stdout
+from fractions import Fraction
 from typing import Dict, Optional
 
 import numpy as np
 import pandas as pd
 import scipy
+
+try:
+    import sympy as sp
+except Exception:  # pragma: no cover - optional until the env venv is rebuilt
+    sp = None
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg", force=True)
+    import matplotlib.pyplot as plt
+except Exception:  # pragma: no cover - optional until the env venv is rebuilt
+    matplotlib = None
+    plt = None
 from fastapi import FastAPI, Request
 from pydantic import BaseModel, PrivateAttr
 
@@ -39,6 +66,12 @@ from nemo_gym.server_utils import SESSION_ID_KEY
 
 class PythonExecutorResourcesServerConfig(BaseResourcesServerConfig):
     max_execution_time: int = 10
+    # Hard cap (chars) on EACH tool-output field returned to the model. A single cell
+    # can emit megabytes — e.g. printing exact integers/fractions whose size grows
+    # doubly-exponentially — which floods the agent's context, exhausts the per-turn
+    # token budget, and kills the rollout with no answer (observed on AIME: 2-9 MB
+    # stdout -> next turn truncated at max_output_tokens -> reward 0). 0 disables.
+    max_tool_output_chars: int = 12000
 
 
 class ExecutePythonRequest(BaseModel):
@@ -53,35 +86,144 @@ class ExecutePythonResponse(BaseModel):
     result: Optional[str] = None
 
 
-def _session_worker(child_conn, max_execution_time: int):
-    """Runs forever in its own process, keeping globals between calls."""
-    exec_globals = {
-        "__builtins__": {
-            "print": print,
-            "len": len,
-            "str": str,
-            "int": int,
-            "float": float,
-            "list": list,
-            "dict": dict,
-            "tuple": tuple,
-            "set": set,
-            "min": min,
-            "max": max,
-            "sum": sum,
-            "abs": abs,
-            "range": range,
-            "enumerate": enumerate,
-            "zip": zip,
-            "__import__": __import__,
-        },
+_TRACEBACK_MARKER = "Traceback (most recent call last):"
+
+
+def _truncate_output(text: Optional[str], limit: int) -> Optional[str]:
+    """Bound one tool-output field to ``limit`` chars, keeping the most useful part.
+
+    - ``None`` / within-limit / ``limit <= 0``: returned unchanged.
+    - Contains a Python traceback: keep from the **last** traceback to the end (the
+      actionable error), dropping the noisy preamble before it. If that tail still
+      exceeds ``limit``, keep its final ``limit`` chars (the exception line is last).
+    - Otherwise: keep a head + tail with a marker noting how many chars were dropped
+      (some cells print the answer last, so the tail is worth preserving too).
+    """
+    if not text or limit <= 0 or len(text) <= limit:
+        return text
+
+    idx = text.rfind(_TRACEBACK_MARKER)
+    if idx != -1:
+        tail = text[idx:]
+        if len(tail) <= limit:
+            return f"[... {idx} chars before final traceback truncated ...]\n{tail}"
+        return f"[... output truncated to last {limit} chars ...]\n{tail[-limit:]}"
+
+    head_n = (limit * 6) // 10
+    tail_n = limit - head_n
+    dropped = len(text) - head_n - tail_n
+    return f"{text[:head_n]}\n[... {dropped} chars truncated ...]\n{text[-tail_n:]}"
+
+
+_ALLOWED_BUILTIN_NAMES = (
+    "__build_class__",
+    "__import__",
+    "abs",
+    "all",
+    "any",
+    "bool",
+    "callable",
+    "chr",
+    "complex",
+    "dict",
+    "dir",
+    "divmod",
+    "enumerate",
+    "Exception",
+    "filter",
+    "float",
+    "format",
+    "frozenset",
+    "getattr",
+    "hasattr",
+    "hash",
+    "hex",
+    "id",
+    "int",
+    "isinstance",
+    "issubclass",
+    "iter",
+    "len",
+    "list",
+    "map",
+    "max",
+    "min",
+    "next",
+    "object",
+    "oct",
+    "ord",
+    "pow",
+    "print",
+    "range",
+    "repr",
+    "reversed",
+    "round",
+    "set",
+    "slice",
+    "sorted",
+    "str",
+    "sum",
+    "tuple",
+    "type",
+    "zip",
+    "AssertionError",
+    "ImportError",
+    "IndexError",
+    "KeyError",
+    "NameError",
+    "RuntimeError",
+    "TypeError",
+    "ValueError",
+    "ZeroDivisionError",
+)
+
+
+def _executor_namespace() -> dict:
+    return {
+        "__builtins__": {name: getattr(builtins, name) for name in _ALLOWED_BUILTIN_NAMES},
         "np": np,
         "numpy": np,
         "scipy": scipy,
         "pd": pd,
         "pandas": pd,
+        "math": math,
+        "cmath": cmath,
+        "sp": sp,
+        "sympy": sp,
+        "Fraction": Fraction,
+        "fractions": fractions,
+        "itertools": itertools,
+        "combinations": itertools.combinations,
+        "permutations": itertools.permutations,
+        "product": itertools.product,
+        "functools": functools,
+        "lru_cache": functools.lru_cache,
+        "reduce": functools.reduce,
+        "collections": collections,
+        "Counter": collections.Counter,
+        "defaultdict": collections.defaultdict,
+        "deque": collections.deque,
+        "statistics": statistics,
+        "mean": statistics.mean,
+        "median": statistics.median,
+        "decimal": decimal,
+        "Decimal": decimal.Decimal,
+        "random": random,
+        "re": re,
+        "sys": sys,
+        "matplotlib": matplotlib,
+        "plt": plt,
     }
-    exec_locals = {}
+
+
+def _session_worker(child_conn, max_execution_time: int):
+    """Runs forever in its own process, keeping globals between calls."""
+    if hasattr(sys, "set_int_max_str_digits"):
+        sys.set_int_max_str_digits(0)
+    exec_globals = _executor_namespace()
+    # Use a single namespace like a notebook cell. With separate globals/locals,
+    # functions defined by the model cannot see variables defined beside them.
+    exec_locals = exec_globals
     while True:
         msg = child_conn.recv()
         if msg["cmd"] == "exec":
@@ -171,8 +313,23 @@ class PythonExecutorResourcesServer(SimpleResourcesServer):
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()
         app.post("/execute_python")(self.execute_python)
+        # Nemotron-Cascade-2's native code-exec tool is `stateful_python_code_exec`
+        # (param `code`). The agent posts to /<tool_name>, so this must be routable.
+        app.post("/stateful_python_code_exec")(self.execute_python)
         app.post("/end_session")(self.end_session)
+        # Robustness catch-all: NC2's qwen3_coder tool-call parser can occasionally
+        # mis-parse the function name (observed variants: stateful_python, executor,
+        # executable, executepython, ...). Since the agent posts the parsed name to
+        # /<name>, route ANY otherwise-unmatched code-bearing tool call to the
+        # executor instead of 404ing and wasting a turn. Explicit routes above and
+        # base control routes (/verify, /seed_session, /aggregate_metrics, ...) are
+        # registered first, so FastAPI matches them before this fallback.
+        app.post("/{tool_name}")(self._tool_call_fallback)
         return app
+
+    async def _tool_call_fallback(self, request: Request, body: ExecutePythonRequest) -> ExecutePythonResponse:
+        """Route any unrecognized (mis-parsed) code-exec tool name to the executor."""
+        return await self.execute_python(request, body)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -191,18 +348,21 @@ class PythonExecutorResourcesServer(SimpleResourcesServer):
                 handle.exec,
                 body.code,
             )
+            # Cap each field so a runaway print (megabyte-scale exact integers, giant
+            # arrays, ...) can't flood the agent context and starve the next turn.
+            limit = self.config.max_tool_output_chars
             return ExecutePythonResponse(
                 success=True,
-                stdout=stdout,
-                stderr=stderr,
-                result=result,
+                stdout=_truncate_output(stdout, limit),
+                stderr=_truncate_output(stderr, limit),
+                result=_truncate_output(result, limit),
             )
         except Exception as e:
             return ExecutePythonResponse(
                 success=False,
                 stdout="",
                 stderr="",
-                error_message=str(e),
+                error_message=_truncate_output(str(e), self.config.max_tool_output_chars),
             )
 
     async def end_session(self, request: Request) -> ExecutePythonResponse:
@@ -272,7 +432,7 @@ def _normalize_answer(s: str) -> str:
 
 
 def _answers_match(actual: Optional[str], expected: str) -> bool:
-    """Compare answers after normalization, with numeric fallback."""
+    """Compare answers after normalization, with numeric + symbolic fallbacks."""
     if actual is None:
         return False
 
@@ -292,7 +452,35 @@ def _answers_match(actual: Optional[str], expected: str) -> bool:
     except (ValueError, OverflowError):
         pass
 
+    # Symbolic / LaTeX-aware fallback via math_verify. Handles fraction<->decimal
+    # and constant LaTeX forms the string/float paths miss (\frac{1}{4} == 0.25,
+    # \frac{3\pi}{8}, nested radicals). This is what makes arxivmath-v's
+    # verifiable-but-non-integer answers gradable. ADDITIVE: it only ever turns a
+    # miss into a match, so integer answers (dapo train, aime) are unaffected.
+    # Pass the RAW (un-normalized) boxed strings — math_verify wants the LaTeX.
+    if _math_verify_equal(actual, expected):
+        return True
+
     return False
+
+
+def _math_verify_equal(actual: str, expected: str) -> bool:
+    """Real/symbolic equality of two LaTeX answers via HF math_verify (sympy-backed).
+
+    Lazy-imported and fully guarded: if math-verify is not installed in this
+    server's venv (or parsing/verify raises/times out), we return False and the
+    caller's string/float result stands — so the grader never regresses.
+    """
+    try:
+        from math_verify import parse, verify
+    except Exception:  # pragma: no cover - optional until the env venv has math-verify
+        return False
+    try:
+        gold = parse("$" + str(expected) + "$")
+        pred = parse("$" + str(actual) + "$")
+        return bool(verify(gold, pred))
+    except Exception:
+        return False
 
 
 def _extract_boxed_answer(text: str) -> Optional[str]:
